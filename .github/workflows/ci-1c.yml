@@ -205,15 +205,25 @@ jobs:
             throw "Regression report was not created: $reportJson"
           }
 
-          $data = Get-Content $reportJson -Raw -Encoding UTF8 | ConvertFrom-Json
-          $total = @($data.results).Count
-          $passed = @($data.results | Where-Object { $_.status -eq 'PASS' }).Count
-          $failed = @($data.results | Where-Object { $_.status -ne 'PASS' }).Count
-          "status=$($data.status)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $raw = (Get-Content $reportJson -Raw -Encoding UTF8).TrimStart([char]0xFEFF).Trim()
+          if ($raw.StartsWith('{')) {
+            $data = $raw | ConvertFrom-Json
+            $total = @($data.results).Count
+            $passed = @($data.results | Where-Object { $_.status -eq 'PASS' }).Count
+            $failed = @($data.results | Where-Object { $_.status -ne 'PASS' }).Count
+            $regStatus = "$($data.status)"
+          } else {
+            $lines = $raw -split "\r?\n" | Where-Object { $_ -match '^(PASS|FAIL)\s*\|' }
+            $total = @($lines).Count
+            $passed = @($lines | Where-Object { $_ -match '^PASS\s*\|' }).Count
+            $failed = @($lines | Where-Object { $_ -match '^FAIL\s*\|' }).Count
+            $regStatus = if ($total -eq 0) { 'EMPTY' } elseif ($failed -eq 0) { 'PASS' } else { 'FAIL' }
+          }
+          "status=$regStatus" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "total=$total" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "passed=$passed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "failed=$failed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Regression: status=$($data.status), passed=$passed/$total, failed=$failed"
+          Write-Host "Regression: status=$regStatus, passed=$passed/$total, failed=$failed"
 
       - name: Capture Form Screenshots (Windows)
         if: always()
