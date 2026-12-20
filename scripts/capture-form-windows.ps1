@@ -15,11 +15,11 @@ param(
   [int]$RenderWaitSeconds = 8,
   [string[]]$Sizes = @("1280x720", "1440x900"),
   [string[]]$Pages = @(
-    "ПерваяСтраница=fields",
-    "СтраницаКомандыИДекорации=commands",
-    "ВтораяСтраница=summary",
-    "СтраницаДинамическийСписок=dynamic-list",
-    "СтраницаПротоколАвтотестов=tests"
+    "fields",
+    "commands",
+    "summary",
+    "dynamic-list",
+    "tests"
   )
 )
 
