@@ -154,53 +154,374 @@ jobs:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL || 'http://127.0.0.1:9000' }}
           PR_NUMBER: ${{ github.event.pull_request.number || '' }}
           BRANCH_NAME: ${{ github.ref_name }}
+          BASE_BRANCH: ${{ github.base_ref || github.ref_name }}
         run: |
-          $projKey = "1c_form_editor"
           $base = $env:SONAR_HOST_URL.TrimEnd('/')
-          $headers = @{}
-          if ($env:SONAR_TOKEN) {
-            $headers.Authorization = "Bearer $($env:SONAR_TOKEN)"
-          }
-
-          $lines = @(
-            "<!-- formeditor-sonar-report -->",
-            "## SonarQube + BSL LS - ``$projKey``",
-            ""
-          )
-
-          $refParam = if ($env:PR_NUMBER) { "pullRequest=$($env:PR_NUMBER)" } else { "branch=$([uri]::EscapeDataString($env:BRANCH_NAME))" }
-          $dashboardUrl = "$base/dashboard?id=$projKey&$refParam"
+          $projKey = "1c_form_editor"
+          $headers = @{ Authorization = "Bearer $($env:SONAR_TOKEN)" }
+          $outDir = "build\sonar"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
           try {
-            $qg = Invoke-RestMethod -Uri "$base/api/qualitygates/project_status?projectKey=$projKey&$refParam" -Headers $headers -TimeoutSec 15
-            $qgStatus = $qg.projectStatus.status
-            $lines += "- **Quality Gate:** ``$qgStatus``"
-          } catch {
-            $lines += "- **Quality Gate:** unavailable ($($_.Exception.Message))"
-          }
+            function Invoke-SonarJson([string]$uri) {
+              $r = Invoke-WebRequest -Uri $uri -Headers $headers -UseBasicParsing -TimeoutSec 15
+              $json = [Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray())
+              return ($json | ConvertFrom-Json)
+            }
 
-          try {
-            $measures = Invoke-RestMethod -Uri "$base/api/measures/component?component=$projKey&$refParam&metricKeys=bugs,vulnerabilities,code_smells,ncloc" -Headers $headers -TimeoutSec 15
-            $map = @{}
-            foreach ($m in $measures.component.measures) { $map[$m.metric] = $m.value }
-            $lines += "- **Metrics:** bugs=``$($map['bugs'])``, vulnerabilities=``$($map['vulnerabilities'])``, code_smells=``$($map['code_smells'])``, ncloc=``$($map['ncloc'])``"
-          } catch {}
+            # Wait for SonarQube Compute Engine to finish analyzing this report
+            $ce = $null
+            for ($i = 0; $i -lt 36; $i++) {
+              $ce = Invoke-SonarJson "$base/api/ce/component?component=$projKey"
+              if (-not $ce.queue -or $ce.queue.Count -eq 0) {
+                if ($ce.current -and $ce.current.status -in @("SUCCESS", "FAILED", "CANCELED")) { break }
+              }
+              Start-Sleep -Seconds 3
+            }
 
-          $bslJson = "build\sonar\bsl-json.json"
-          if (Test-Path $bslJson) {
+            $scopeParam = ""
+            $qgUrl = "$base/api/qualitygates/project_status?projectKey=$projKey"
+            $dashUrl = "$base/dashboard?id=$projKey"
+            if ($env:PR_NUMBER) {
+              $pr = $env:PR_NUMBER
+              $scopeParam = "&pullRequest=$pr"
+              $qgUrl += "&pullRequest=$pr"
+              $dashUrl += "&pullRequest=$pr"
+            } else {
+              $br = [uri]::EscapeDataString($env:BRANCH_NAME)
+              $scopeParam = "&branch=$br"
+              $qgUrl += "&branch=$br"
+              $dashUrl += "&branch=$br"
+            }
+
+            $all = Invoke-SonarJson "$base/api/issues/search?componentKeys=$projKey&ps=1&facets=severities,types,rules,files$scopeParam"
+            $new = Invoke-SonarJson "$base/api/issues/search?componentKeys=$projKey&ps=20&s=SEVERITY&asc=false&inNewCodePeriod=true&facets=severities,types$scopeParam"
+            $errList = Invoke-SonarJson "$base/api/issues/search?componentKeys=$projKey&ps=15&s=SEVERITY&asc=false&severities=BLOCKER,CRITICAL$scopeParam"
+            $qg = Invoke-SonarJson $qgUrl
+
+            $histBranch = $env:BASE_BRANCH
+            $trend = @{}
             try {
-              $data = Get-Content $bslJson -Raw -Encoding UTF8 | ConvertFrom-Json
-              $totalDiag = 0
-              foreach ($fi in $data.fileinfos) { $totalDiag += @($fi.diagnostics).Count }
-              $lines += "- **BSL Language Server:** diagnostics: **$totalDiag** (in $(@($data.fileinfos).Count) files)"
-            } catch {}
+              $hist = Invoke-SonarJson "$base/api/measures/search_history?component=$projKey&metrics=violations,bugs,vulnerabilities,code_smells&ps=2&branch=$([uri]::EscapeDataString($histBranch))"
+              foreach ($m in $hist.measures) {
+                $pts = @($m.history)
+                if ($pts.Count -ge 2) {
+                  $prev = [int]$pts[$pts.Count - 2].value
+                  $curr = [int]$pts[$pts.Count - 1].value
+                  $delta = $curr - $prev
+                  $trend[$m.metric] = if ($delta -lt 0) { "``$delta`` (improved)" } elseif ($delta -gt 0) { "``+$delta`` (regressed)" } else { "``0``" }
+                } elseif ($pts.Count -eq 1) {
+                  $trend[$m.metric] = "baseline"
+                }
+              }
+            } catch {
+              Write-Host "Trend history unavailable: $_"
+            }
+
+            function Get-FacetMap($resp, [string]$prop) {
+              $m = @{}
+              $f = $resp.facets | Where-Object { $_.property -eq $prop } | Select-Object -First 1
+              if ($f) { foreach ($v in $f.values) { $m[$v.val] = [int]$v.count } }
+              return $m
+            }
+
+            function Format-IssueTable($issueList, [string]$emptyText) {
+              $out = @()
+              if ($issueList -and $issueList.Count -gt 0) {
+                $out += "| Severity | Type | File:Line | Rule | Message |"
+                $out += "|---|---|---|---|---|"
+                foreach ($iss in $issueList) {
+                  $file = ($iss.component -replace "^$([regex]::Escape($projKey)):", '')
+                  $loc = if ($iss.line) { "${file}:$($iss.line)" } else { $file }
+                  $encFile = (($file -split '/') | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
+                  $ghUrl = "https://github.com/${{ github.repository }}/blob/${{ github.sha }}/$encFile"
+                  if ($iss.line) { $ghUrl += "#L$($iss.line)" }
+                  $locCell = "[``$loc``]($ghUrl)"
+                  $msg = ($iss.message -replace '\|', '\|' -replace "`r?`n", ' ')
+                  if ($msg.Length -gt 120) { $msg = $msg.Substring(0, 117) + "..." }
+                  $out += "| ``$($iss.severity)`` | ``$($iss.type)`` | $locCell | ``$($iss.rule)`` | $msg |"
+                }
+              } else {
+                $out += $emptyText
+              }
+              return $out
+            }
+
+            $allSev = Get-FacetMap $all 'severities'
+            $newSev = Get-FacetMap $new 'severities'
+            $allType = Get-FacetMap $all 'types'
+            $newType = Get-FacetMap $new 'types'
+            $topRules = ($all.facets | Where-Object { $_.property -eq 'rules' }).values
+            $topFiles = ($all.facets | Where-Object { $_.property -eq 'files' }).values | Select-Object -First 10
+
+            # Per-rule baseline comparison stored on runner cache
+            $baselineDir = "C:\ci-cache\sonar\1cFormEditor"
+            New-Item -ItemType Directory -Force -Path $baselineDir | Out-Null
+            $safeBranch = ($histBranch -replace '[^a-zA-Z0-9._-]', '_')
+            $baselineFile = Join-Path $baselineDir "rules-baseline-$safeBranch.json"
+            $prevRules = @{}
+            if (Test-Path $baselineFile) {
+              try {
+                $prevObj = Get-Content $baselineFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($p in $prevObj.PSObject.Properties) { $prevRules[$p.Name] = [int]$p.Value }
+              } catch {}
+            }
+            $currRules = @{}
+            foreach ($r in $topRules) { $currRules[$r.val] = [int]$r.count }
+            $ruleChanges = @()
+            if ($prevRules.Count -gt 0) {
+              $allRuleKeys = @($currRules.Keys + $prevRules.Keys | Sort-Object -Unique)
+              foreach ($rk in $allRuleKeys) {
+                $pv = if ($prevRules.ContainsKey($rk)) { [int]$prevRules[$rk] } else { 0 }
+                $cv = if ($currRules.ContainsKey($rk)) { [int]$currRules[$rk] } else { 0 }
+                $d = $cv - $pv
+                if ($d -ne 0) {
+                  $ruleChanges += [PSCustomObject]@{ Rule = $rk; Prev = $pv; Curr = $cv; Delta = $d }
+                }
+              }
+              $ruleChanges = @($ruleChanges | Sort-Object Delta)
+            }
+            if (-not $env:PR_NUMBER) {
+              $currRules | ConvertTo-Json -Depth 3 | Set-Content -Path $baselineFile -Encoding UTF8
+            }
+
+            $metricKeys = "ncloc,files,sqale_index,reliability_rating,security_rating,sqale_rating,duplicated_lines_density,cognitive_complexity,complexity,security_hotspots"
+            $mMap = @{}
+            try {
+              $measResp = Invoke-SonarJson "$base/api/measures/component?component=$projKey&metricKeys=$metricKeys$scopeParam"
+              foreach ($ms in $measResp.component.measures) { $mMap[$ms.metric] = $ms.value }
+            } catch {
+              Write-Host "Extended measures unavailable: $_"
+            }
+
+            # BSL Language Server summary
+            $bslDiagTotal = 0
+            $bslFilesCount = 0
+            $bslJson = "build\sonar\bsl-json.json"
+            if (Test-Path $bslJson) {
+              try {
+                $bslData = Get-Content $bslJson -Raw -Encoding UTF8 | ConvertFrom-Json
+                $bslFilesCount = @($bslData.fileinfos).Count
+                foreach ($fi in $bslData.fileinfos) { $bslDiagTotal += @($fi.diagnostics).Count }
+              } catch {}
+            }
+
+            function Get-RatingLetter([string]$val) {
+              switch ($val) {
+                '1.0' { return 'A' }
+                '2.0' { return 'B' }
+                '3.0' { return 'C' }
+                '4.0' { return 'D' }
+                '5.0' { return 'E' }
+                '1'   { return 'A' }
+                '2'   { return 'B' }
+                '3'   { return 'C' }
+                '4'   { return 'D' }
+                '5'   { return 'E' }
+                default { return '-' }
+              }
+            }
+            function Get-RatingColor([string]$letter) {
+              switch ($letter) {
+                'A' { return 'brightgreen' }
+                'B' { return 'green' }
+                'C' { return 'yellow' }
+                'D' { return 'orange' }
+                'E' { return 'red' }
+                default { return 'lightgrey' }
+              }
+            }
+            function Format-Debt([string]$minutesStr) {
+              if (-not $minutesStr) { return '-' }
+              $mins = [int]$minutesStr
+              if ($mins -le 0) { return '0min' }
+              $days = [int][math]::Floor($mins / 480)
+              $rem = $mins % 480
+              $hrs = [int][math]::Floor($rem / 60)
+              $m = $rem % 60
+              if ($days -gt 0) { return "${days}d ${hrs}h" }
+              if ($hrs -gt 0) { return "${hrs}h ${m}m" }
+              return "${m}min"
+            }
+            function Format-Num([string]$v) {
+              if (-not $v) { return '-' }
+              $n = [double]$v
+              $ic = [cultureinfo]::InvariantCulture
+              if ($n -ge 1000) { return [string]::Format($ic, "{0:N1}k", ($n / 1000)) }
+              return [string]::Format($ic, "{0:N0}", $n)
+            }
+
+            $relR = Get-RatingLetter $mMap['reliability_rating']
+            $secR = Get-RatingLetter $mMap['security_rating']
+            $mntR = Get-RatingLetter $mMap['sqale_rating']
+            $debtTxt = Format-Debt $mMap['sqale_index']
+            $debtBadge = [uri]::EscapeDataString($debtTxt)
+            $dupVal = if ($mMap['duplicated_lines_density']) { [string]::Format([cultureinfo]::InvariantCulture, "{0:N1}%", [double]$mMap['duplicated_lines_density']) } else { '-' }
+            $dupBadge = [uri]::EscapeDataString($dupVal)
+            $locTxt = Format-Num $mMap['ncloc']
+            $locBadge = [uri]::EscapeDataString($locTxt)
+            $cogTxt = Format-Num $mMap['cognitive_complexity']
+            $cycTxt = Format-Num $mMap['complexity']
+            $hotTxt = if ($mMap['security_hotspots']) { $mMap['security_hotspots'] } else { '0' }
+            $filesTxt = if ($mMap['files']) { $mMap['files'] } else { '-' }
+
+            $qgBadge = switch ($qg.projectStatus.status) {
+              'OK'    { 'PASSED (`OK`)' }
+              'ERROR' { 'FAILED (`ERROR`)' }
+              default { "``$($qg.projectStatus.status)``" }
+            }
+            $qgColor = if ($qg.projectStatus.status -eq 'OK') { 'brightgreen' } else { 'red' }
+            $qgShort = if ($qg.projectStatus.status -eq 'OK') { 'PASSED' } else { 'FAILED' }
+            $newColor = if ($new.total -eq 0) { 'brightgreen' } elseif ([int]$newSev['BLOCKER'] -gt 0 -or [int]$newSev['CRITICAL'] -gt 0) { 'red' } else { 'yellow' }
+
+            $badgeBar = @(
+              "![Quality Gate](https://img.shields.io/badge/Quality_Gate-${qgShort}-${qgColor}?style=flat-square)",
+              "![New Issues](https://img.shields.io/badge/New_Issues-$($new.total)-${newColor}?style=flat-square)",
+              "![Reliability](https://img.shields.io/badge/Reliability-${relR}-$(Get-RatingColor $relR)?style=flat-square)",
+              "![Security](https://img.shields.io/badge/Security-${secR}-$(Get-RatingColor $secR)?style=flat-square)",
+              "![Maintainability](https://img.shields.io/badge/Maintainability-${mntR}-$(Get-RatingColor $mntR)?style=flat-square)",
+              "![Tech Debt](https://img.shields.io/badge/Tech_Debt-${debtBadge}-blue?style=flat-square)",
+              "![Duplications](https://img.shields.io/badge/Duplications-${dupBadge}-informational?style=flat-square)",
+              "![LOC](https://img.shields.io/badge/LOC-${locBadge}-lightgrey?style=flat-square)"
+            ) -join ' '
+
+            $vDelta = if ($trend['violations']) { $trend['violations'] } else { "-" }
+            $bDelta = if ($trend['bugs']) { $trend['bugs'] } else { "-" }
+            $vuDelta = if ($trend['vulnerabilities']) { $trend['vulnerabilities'] } else { "-" }
+            $csDelta = if ($trend['code_smells']) { $trend['code_smells'] } else { "-" }
+
+            $scopeLabel = if ($env:PR_NUMBER) { "PR #$($env:PR_NUMBER) -> ``$histBranch``" } else { "branch ``$histBranch``" }
+            $lines = @(
+              "<!-- formeditor-sonar-report -->",
+              "## SonarQube Executive Report: ``$projKey``",
+              "",
+              $badgeBar,
+              "",
+              "> $scopeLabel | CE: ``$($ce.current.status)`` | Files: **$filesTxt** | BSL LS diagnostics: **$bslDiagTotal** ($bslFilesCount files) | [Open SonarQube Dashboard]($dashUrl)",
+              "",
+              "### Key Metrics Scorecard",
+              "",
+              "| Metric | Current | Delta vs previous | Rating / Breakdown |",
+              "|---|---:|---|---|",
+              "| **Quality Gate** | $qgBadge | - | CE: ``$($ce.current.status)`` |",
+              "| **New Issues (New Code)** | **$($new.total)** | - | BLOCKER: **$([int]$newSev['BLOCKER'])** / CRITICAL: **$([int]$newSev['CRITICAL'])** / MAJOR: **$([int]$newSev['MAJOR'])** |",
+              "| **Total Issues (Overall)** | **$($all.total)** | $vDelta | $($topRules.Count) rule types |",
+              "| **Bugs** | **$([int]$allType['BUG'])** | $bDelta | Reliability: **$relR** |",
+              "| **Vulnerabilities** | **$([int]$allType['VULNERABILITY'])** | $vuDelta | Security: **$secR** |",
+              "| **Security Hotspots** | **$hotTxt** | - | Review in dashboard |",
+              "| **Code Smells** | **$([int]$allType['CODE_SMELL'])** | $csDelta | Maintainability: **$mntR** |",
+              "| **Technical Debt** | **$debtTxt** | - | Effort to resolve smells |",
+              "| **Duplicated Lines** | **$dupVal** | - | Target < 3.0% |",
+              "| **Lines of Code (NCLOC)** | **$locTxt** | - | Files: **$filesTxt** |",
+              "| **Cognitive Complexity** | **$cogTxt** | - | Cyclomatic: **$cycTxt** |",
+              "| **BSL LS Diagnostics** | **$bslDiagTotal** | - | $bslFilesCount files scanned |",
+              ""
+            )
+
+            $lines += "### New Issues (New Code)"
+            $lines += Format-IssueTable $new.issues "No new issues found in the New Code period."
+            $lines += ""
+
+            if ($ruleChanges.Count -gt 0) {
+              $lines += "### Rule Changes vs Previous Baseline ($histBranch)"
+              $lines += "| Rule | Previous | Current | Delta |"
+              $lines += "|---|---:|---:|---:|"
+              foreach ($rc in $ruleChanges) {
+                $dText = if ($rc.Delta -lt 0) { "**$($rc.Delta)** (improved)" } else { "**+$($rc.Delta)** (regressed)" }
+                $lines += "| ``$($rc.Rule)`` | $($rc.Prev) | $($rc.Curr) | $dText |"
+              }
+              $lines += ""
+            }
+
+            $lines += "<details><summary>Critical & Blocker errors ($($errList.total) total, showing top 15)</summary>"
+            $lines += ""
+            $lines += Format-IssueTable $errList.issues "No BLOCKER or CRITICAL issues found."
+            $lines += ""
+            $lines += "</details>"
+            $lines += ""
+
+            if ([int]$all.total -gt 0) {
+              $lines += "<details><summary>Visual charts (By Severity & By Type)</summary>"
+              $lines += ""
+              $lines += '```mermaid'
+              $lines += 'pie showData'
+              $lines += '  title Issues by Severity'
+              foreach ($s in @('BLOCKER', 'CRITICAL', 'MAJOR', 'MINOR', 'INFO')) {
+                $sv = [int]$allSev[$s]
+                if ($sv -gt 0) { $lines += "  ""$s"" : $sv" }
+              }
+              $lines += '```'
+              $lines += ""
+              $lines += '```mermaid'
+              $lines += 'pie showData'
+              $lines += '  title Issues by Type'
+              foreach ($t in @('BUG', 'VULNERABILITY', 'CODE_SMELL')) {
+                $tv = [int]$allType[$t]
+                if ($tv -gt 0) { $lines += "  ""$t"" : $tv" }
+              }
+              $lines += '```'
+              $lines += ""
+              $lines += "</details>"
+              $lines += ""
+            }
+
+            $lines += "<details><summary>Overall statistics (Quality Gate, breakdown, top files & all $($topRules.Count) rules)</summary>"
+            $lines += ""
+            if ($qg.projectStatus.conditions -and $qg.projectStatus.conditions.Count -gt 0) {
+              $lines += "#### Quality Gate Conditions"
+              $lines += "| Metric | Actual | Threshold | Status |"
+              $lines += "|---|---|---|---|"
+              foreach ($c in $qg.projectStatus.conditions) {
+                $st = if ($c.status -eq 'OK') { 'OK' } else { "**$($c.status)**" }
+                $lines += "| ``$($c.metricKey)`` | $($c.actualValue) | $($c.comparator) $($c.errorThreshold) | $st |"
+              }
+              $lines += ""
+            }
+
+            $lines += "#### Summary: New vs Overall"
+            $lines += "| Severity | New | Overall |"
+            $lines += "|---|---:|---:|"
+            foreach ($s in @('BLOCKER', 'CRITICAL', 'MAJOR', 'MINOR', 'INFO')) {
+              $lines += "| ``$s`` | $([int]$newSev[$s]) | $([int]$allSev[$s]) |"
+            }
+            $lines += ""
+            $lines += "| Type | New | Overall |"
+            $lines += "|---|---:|---:|"
+            foreach ($t in @('BUG', 'VULNERABILITY', 'CODE_SMELL')) {
+              $lines += "| ``$t`` | $([int]$newType[$t]) | $([int]$allType[$t]) |"
+            }
+            $lines += ""
+
+            if ($topFiles -and $topFiles.Count -gt 0) {
+              $lines += "#### Top 10 files by issue count"
+              $lines += "| File | Issues |"
+              $lines += "|---|---:|"
+              foreach ($f in $topFiles) {
+                $fn = ($f.val -replace "^$([regex]::Escape($projKey)):", '')
+                $lines += "| ``$fn`` | $($f.count) |"
+              }
+              $lines += ""
+            }
+
+            if ($topRules -and $topRules.Count -gt 0) {
+              $lines += "#### All rules ($($topRules.Count) rule types)"
+              $lines += "| Rule | Count |"
+              $lines += "|---|---:|"
+              foreach ($r in $topRules) {
+                $lines += "| ``$($r.val)`` | $($r.count) |"
+              }
+              $lines += ""
+            }
+            $lines += "</details>"
+
+            $body = ($lines -join "`n") + "`n"
+          } catch {
+            Write-Host "Could not fetch full SonarQube report via API: $_"
+            $body = "<!-- formeditor-sonar-report -->`n## SonarQube Report`nCould not query API: $_`nDashboard: $base/dashboard?id=$projKey`n"
           }
 
-          $lines += "- **Dashboard:** $dashboardUrl"
-          $body = ($lines -join "`n") + "`n"
           $body | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          New-Item -ItemType Directory -Force -Path "build\sonar" | Out-Null
-          [System.IO.File]::WriteAllText((Join-Path $PWD "build\sonar\pr-comment.md"), $body, [System.Text.UTF8Encoding]::new($false))
+          [System.IO.File]::WriteAllText((Join-Path $PWD "$outDir\pr-comment.md"), $body, [System.Text.UTF8Encoding]::new($false))
 
       - name: Post Sticky PR Comment
         if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
