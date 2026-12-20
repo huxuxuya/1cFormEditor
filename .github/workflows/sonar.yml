@@ -164,7 +164,7 @@ jobs:
 
           $lines = @(
             "<!-- formeditor-sonar-report -->",
-            "## 🔍 SonarQube + BSL LS — ``$projKey``",
+            "## SonarQube + BSL LS - ``$projKey``",
             ""
           )
 
@@ -174,17 +174,16 @@ jobs:
           try {
             $qg = Invoke-RestMethod -Uri "$base/api/qualitygates/project_status?projectKey=$projKey&$refParam" -Headers $headers -TimeoutSec 15
             $qgStatus = $qg.projectStatus.status
-            $qgIcon = if ($qgStatus -eq 'OK') { '✅' } elseif ($qgStatus -eq 'ERROR') { '❌' } else { 'ℹ️' }
-            $lines += "- **Quality Gate:** $qgIcon ``$qgStatus``"
+            $lines += "- **Quality Gate:** ``$qgStatus``"
           } catch {
-            $lines += "- **Quality Gate:** ⚠️ недоступно ($($_.Exception.Message))"
+            $lines += "- **Quality Gate:** unavailable ($($_.Exception.Message))"
           }
 
           try {
             $measures = Invoke-RestMethod -Uri "$base/api/measures/component?component=$projKey&$refParam&metricKeys=bugs,vulnerabilities,code_smells,ncloc" -Headers $headers -TimeoutSec 15
             $map = @{}
             foreach ($m in $measures.component.measures) { $map[$m.metric] = $m.value }
-            $lines += "- **Метрики:** bugs=``$($map['bugs'])``, vulnerabilities=``$($map['vulnerabilities'])``, code_smells=``$($map['code_smells'])``, ncloc=``$($map['ncloc'])``"
+            $lines += "- **Metrics:** bugs=``$($map['bugs'])``, vulnerabilities=``$($map['vulnerabilities'])``, code_smells=``$($map['code_smells'])``, ncloc=``$($map['ncloc'])``"
           } catch {}
 
           $bslJson = "build\sonar\bsl-json.json"
@@ -193,7 +192,7 @@ jobs:
               $data = Get-Content $bslJson -Raw -Encoding UTF8 | ConvertFrom-Json
               $totalDiag = 0
               foreach ($fi in $data.fileinfos) { $totalDiag += @($fi.diagnostics).Count }
-              $lines += "- **BSL Language Server:** найдено замечаний: **$totalDiag** (в $(@($data.fileinfos).Count) файлах)"
+              $lines += "- **BSL Language Server:** diagnostics: **$totalDiag** (in $(@($data.fileinfos).Count) files)"
             } catch {}
           }
 

@@ -121,9 +121,20 @@ jobs:
           )
           [System.IO.File]::WriteAllText($batchFile, (($cmds -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
 
-          & $env:EDT_CLI -data $env:EDT_WS -command-file $batchFile 2>&1 | Tee-Object -FilePath $log
-          if ($LASTEXITCODE -ne 0) {
-            throw "EDT CLI failed with exit code $LASTEXITCODE"
+          Push-Location (Split-Path $env:EDT_CLI)
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & $env:EDT_CLI -data "$($env:EDT_WS)" -timeout 1800 -file $batchFile *>&1 | Tee-Object -FilePath $log
+          $edtRc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEAP
+          Pop-Location
+          if ($edtRc -ne 0) {
+            $metaLog = Join-Path $env:EDT_WS ".metadata\.log"
+            if (Test-Path $metaLog) {
+              Write-Host "--- .metadata/.log (tail 40) ---"
+              Get-Content $metaLog -Tail 40 | Write-Host
+            }
+            throw "EDT CLI failed with exit code $edtRc"
           }
           if (-not (Test-Path "$($env:RUN_DIR)\xml\Configuration.xml")) {
             throw "EDT export did not produce Configuration.xml"
@@ -371,13 +382,13 @@ jobs:
           REG_PASSED: ${{ steps.regression.outputs.passed || '0' }}
           REG_FAILED: ${{ steps.regression.outputs.failed || '0' }}
         run: |
-          $regIcon = if ($env:REG_STATUS -eq 'PASS') { '✅' } elseif ($env:REG_STATUS -eq 'FAIL') { '❌' } else { '⚠️' }
+          $regIcon = if ($env:REG_STATUS -eq 'PASS') { 'PASS' } elseif ($env:REG_STATUS -eq 'FAIL') { 'FAIL' } else { 'WARN' }
           $lines = @(
             "<!-- formeditor-ci-1c-report -->",
-            "## 🧪 1C EDT, Regression & Visual Diff — FormEditor",
+            "## 1C EDT, Regression & Visual Diff - FormEditor",
             "",
-            "- **Платформа 1С:** ``$($env:V8_VER)``",
-            "- **Регрессионные тесты:** $regIcon ``$($env:REG_STATUS)`` ($($env:REG_PASSED)/$($env:REG_TOTAL) passed, failed: $($env:REG_FAILED))",
+            "- **1C Platform:** ``$($env:V8_VER)``",
+            "- **Regression tests:** ``$regIcon`` / ``$($env:REG_STATUS)`` ($($env:REG_PASSED)/$($env:REG_TOTAL) passed, failed: $($env:REG_FAILED))",
             ""
           )
 
