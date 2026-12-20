@@ -305,6 +305,14 @@ jobs:
           }
           & $env:PYTHON_EXE @argsList
 
+          $mdPath = Join-Path $outDir "visual-diff.md"
+          if ($previewBase -and (Test-Path $mdPath)) {
+            $shaShort = $env:GITHUB_SHA.Substring(0, [Math]::Min(7, $env:GITHUB_SHA.Length))
+            $mdText = [IO.File]::ReadAllText($mdPath, [Text.UTF8Encoding]::new($false))
+            $mdText = $mdText -replace '(https://raw\.githubusercontent\.com/[^)\s]+\.png)(?!\?v=)', "`$1?v=$shaShort"
+            [IO.File]::WriteAllText($mdPath, $mdText, [Text.UTF8Encoding]::new($false))
+          }
+
           $jsonPath = Join-Path $outDir "visual-diff.json"
           if (Test-Path $jsonPath) {
             $vd = Get-Content $jsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
