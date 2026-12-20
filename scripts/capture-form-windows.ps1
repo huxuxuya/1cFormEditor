@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Opens a 1C FormEditor file IB on Windows, resizes the window to target
   resolutions, and captures PNG screenshots of the rendered form for CI
@@ -13,7 +13,14 @@ param(
   [Parameter(Mandatory = $true)][string]$OutDir,
   [int]$StartupTimeoutSeconds = 90,
   [int]$RenderWaitSeconds = 8,
-  [string[]]$Sizes = @("1280x720", "1440x900")
+  [string[]]$Sizes = @("1280x720", "1440x900"),
+  [string[]]$Pages = @(
+    "ПерваяСтраница=fields",
+    "СтраницаКомандыИДекорации=commands",
+    "ВтораяСтраница=summary",
+    "СтраницаДинамическийСписок=dynamic-list",
+    "СтраницаПротоколАвтотестов=tests"
+  )
 )
 
 $ErrorActionPreference = "Stop"
@@ -115,51 +122,59 @@ function Save-WindowScreenshot([IntPtr]$hwnd, [int]$width, [int]$height, [string
   }
 }
 
-$args = @(
-  "ENTERPRISE",
-  "/F`"$IbPath`"",
-  "/DisableStartupDialogs",
-  "/DisableStartupMessages"
-)
+foreach ($pageSpec in $Pages) {
+  $parts = $pageSpec -split '=', 2
+  $pageName = $parts[0].Trim()
+  $pageSlug = if ($parts.Count -ge 2 -and $parts[1].Trim()) { $parts[1].Trim() } else { $pageName }
 
-Write-Host "Starting 1C:Enterprise for screenshot capture..."
-$proc = Start-Process -FilePath $V8Exe -ArgumentList $args -PassThru
-try {
-  $sw = [Diagnostics.Stopwatch]::StartNew()
-  $hwnd = [IntPtr]::Zero
-  while ($sw.Elapsed.TotalSeconds -lt $StartupTimeoutSeconds) {
-    if ($proc.HasExited) {
-      Write-Warning "1cv8.exe exited early (code=$($proc.ExitCode)); skipping screenshots."
+  $args = @(
+    "ENTERPRISE",
+    "/F`"$IbPath`"",
+    "/DisableStartupDialogs",
+    "/DisableStartupMessages",
+    "/C`"FormEditorPage=$pageName`""
+  )
+
+  Write-Host "Starting 1C:Enterprise for screenshot capture (page=$pageName, slug=$pageSlug)..."
+  $proc = Start-Process -FilePath $V8Exe -ArgumentList $args -PassThru
+  try {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $hwnd = [IntPtr]::Zero
+    while ($sw.Elapsed.TotalSeconds -lt $StartupTimeoutSeconds) {
+      if ($proc.HasExited) {
+        Write-Warning "1cv8.exe exited early (code=$($proc.ExitCode)) for page=$pageName; skipping."
+        break
+      }
+      $proc.Refresh()
+      if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
+        $hwnd = $proc.MainWindowHandle
+        break
+      }
+      Start-Sleep -Milliseconds 500
+    }
+
+    if ($hwnd -eq [IntPtr]::Zero) {
+      Write-Warning "No main window handle appeared within ${StartupTimeoutSeconds}s (runner may be non-interactive); skipping remaining screenshots."
       exit 0
     }
-    $proc.Refresh()
-    if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
-      $hwnd = $proc.MainWindowHandle
-      break
+
+    Write-Host "Main window detected ($hwnd) for page=$pageName; waiting ${RenderWaitSeconds}s for form render..."
+    Start-Sleep -Seconds $RenderWaitSeconds
+
+    foreach ($sizeSpec in $Sizes) {
+      if ($sizeSpec -match '^(\d+)x(\d+)$') {
+        $w = [int]$Matches[1]
+        $h = [int]$Matches[2]
+        $outPath = Join-Path $OutDir "form-${pageSlug}-${w}x${h}.png"
+        [void](Save-WindowScreenshot -hwnd $hwnd -width $w -height $h -filePath $outPath)
+      } else {
+        Write-Warning "Ignoring invalid size spec: $sizeSpec"
+      }
     }
-    Start-Sleep -Milliseconds 500
-  }
-
-  if ($hwnd -eq [IntPtr]::Zero) {
-    Write-Warning "No main window handle appeared within ${StartupTimeoutSeconds}s (runner may be non-interactive); skipping screenshots."
-    exit 0
-  }
-
-  Write-Host "Main window detected ($hwnd); waiting ${RenderWaitSeconds}s for form render..."
-  Start-Sleep -Seconds $RenderWaitSeconds
-
-  foreach ($sizeSpec in $Sizes) {
-    if ($sizeSpec -match '^(\d+)x(\d+)$') {
-      $w = [int]$Matches[1]
-      $h = [int]$Matches[2]
-      $outPath = Join-Path $OutDir "form-${w}x${h}.png"
-      [void](Save-WindowScreenshot -hwnd $hwnd -width $w -height $h -filePath $outPath)
-    } else {
-      Write-Warning "Ignoring invalid size spec: $sizeSpec"
+  } finally {
+    if ($proc -and -not $proc.HasExited) {
+      Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+      [void]$proc.WaitForExit(5000)
     }
-  }
-} finally {
-  if ($proc -and -not $proc.HasExited) {
-    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
   }
 }
