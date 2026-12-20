@@ -1,0 +1,424 @@
+name: 1C EDT, Regression & Visual Diff CI (Windows)
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'FormEditor/**'
+      - 'tests/**'
+      - 'scripts/capture-form-windows.ps1'
+      - 'scripts/compare_screenshots.py'
+      - '.github/workflows/ci-1c.yml'
+  pull_request:
+    paths:
+      - 'FormEditor/**'
+      - 'tests/**'
+      - 'scripts/capture-form-windows.ps1'
+      - 'scripts/compare_screenshots.py'
+      - '.github/workflows/ci-1c.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: write
+
+jobs:
+  ci-1c:
+    name: EDT, 1C Regression & Screenshot Diff
+    runs-on: [self-hosted, Windows, X64, palit]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Enable Git longpaths on Windows
+        run: git config --global core.longpaths true
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate 1C, EDT CLI, Python and prepare workspace
+        run: |
+          $edtDir = Get-ChildItem "C:\Program Files\1C\1CE\components\1c-edt-20*" -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $edtDir) { throw "1C:EDT not found in C:\Program Files\1C\1CE\components" }
+          $edtCli = Join-Path $edtDir.FullName "1cedtcli.exe"
+          if (-not (Test-Path $edtCli)) { throw "1cedtcli.exe not found in $($edtDir.FullName)" }
+
+          $v8 = Get-ChildItem "C:\Program Files\1cv8\8.*" -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $v8) { throw "1C:Enterprise 8.x (x64) not found in C:\Program Files\1cv8" }
+          $v8Exe = Join-Path $v8.FullName "bin\1cv8.exe"
+          if (-not (Test-Path $v8Exe)) { throw "1cv8.exe not found at $v8Exe" }
+
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $java25 = Get-ChildItem "C:\Program Files\1C\1CE\components" -Recurse -Filter "java.exe" -ErrorAction SilentlyContinue |
+            Where-Object { (& $_.FullName -version 2>&1 | Out-String) -match 'version "25' } | Select-Object -First 1
+          $ErrorActionPreference = $prevEAP
+          if ($java25) {
+            $jBin = Split-Path $java25.FullName
+            $jHome = Split-Path $jBin
+            "JAVA_HOME=$jHome" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            $jBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          } else {
+            throw "Java 25 not found in C:\Program Files\1C\1CE\components"
+          }
+
+          $pythonExe = (Get-Command python -ErrorAction SilentlyContinue).Source
+          if (-not $pythonExe) { $pythonExe = (Get-Command py -ErrorAction SilentlyContinue).Source }
+          if (-not $pythonExe) { throw "Python not found on runner" }
+
+          $runDir = Join-Path $env:RUNNER_TEMP "formeditor-ci-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          $wsDir = Join-Path $env:LOCALAPPDATA "1c-ci-formeditor-edt-ws"
+          $cacheDir = "C:\ci-cache\1cFormEditor"
+          New-Item -ItemType Directory -Force -Path $runDir, $wsDir, $cacheDir, "$runDir\xml", "$runDir\ib", "$runDir\reports\screenshots", "$runDir\reports\baseline-screenshots", "$runDir\reports\visual-diff" | Out-Null
+
+          $edtTree = (git rev-parse HEAD:FormEditor).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $edtTree) { throw "cannot compute git tree hash of FormEditor/" }
+          $cacheKey = "$edtTree-$($edtDir.Name)-v1"
+          $xmlCache = Join-Path $cacheDir "xml-$cacheKey"
+          $baseShotsCache = Join-Path $cacheDir "visual-baseline"
+
+          Get-ChildItem $cacheDir -Directory -Filter "xml-*" | Sort-Object LastWriteTime -Descending | Select-Object -Skip 3 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
+          "EDT_CLI=$edtCli" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "EDT_WS=$wsDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "V8_EXE=$v8Exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "V8_VER=$($v8.Name)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PYTHON_EXE=$pythonExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RUN_DIR=$runDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CI_CACHE=$cacheDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "XML_CACHE=$xmlCache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BASE_SHOTS_CACHE=$baseShotsCache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "EDT: $edtCli | 1cv8: $v8Exe | Python: $pythonExe | Cache: $xmlCache"
+
+      - name: Check EDT export cache
+        id: cache
+        run: |
+          $hit = Test-Path (Join-Path $env:XML_CACHE ".complete")
+          "hit=$($hit.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "EDT XML cache hit: $hit"
+
+      - name: EDT Validate & Export to XML
+        if: steps.cache.outputs.hit != 'true'
+        run: |
+          $root = ($PWD.Path -replace '\\', '/')
+          $runFwd = ($env:RUN_DIR -replace '\\', '/')
+          $tsv = "$runFwd/reports/edt-validate.tsv"
+          $batchFile = Join-Path $env:RUN_DIR "edt-batch.txt"
+          $log = Join-Path $env:RUN_DIR "reports\edt-batch.log"
+
+          $cmds = @(
+            "validate --file $tsv --project-list $root/FormEditor",
+            "export --project $root/FormEditor --configuration-files $runFwd/xml"
+          )
+          [System.IO.File]::WriteAllText($batchFile, (($cmds -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+
+          & $env:EDT_CLI -data $env:EDT_WS -command-file $batchFile 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) {
+            throw "EDT CLI failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path "$($env:RUN_DIR)\xml\Configuration.xml")) {
+            throw "EDT export did not produce Configuration.xml"
+          }
+
+          New-Item -ItemType Directory -Force -Path $env:XML_CACHE | Out-Null
+          Copy-Item "$($env:RUN_DIR)\xml\*" $env:XML_CACHE -Recurse -Force
+          if (Test-Path $tsv) {
+            Copy-Item $tsv (Join-Path $env:XML_CACHE "edt-validate.tsv") -Force
+          }
+          New-Item -ItemType File -Force -Path (Join-Path $env:XML_CACHE ".complete") | Out-Null
+
+      - name: Restore EDT XML from cache
+        if: steps.cache.outputs.hit == 'true'
+        run: |
+          Copy-Item "$($env:XML_CACHE)\*" "$($env:RUN_DIR)\xml" -Recurse -Force
+          $cachedTsv = Join-Path $env:XML_CACHE "edt-validate.tsv"
+          if (Test-Path $cachedTsv) {
+            Copy-Item $cachedTsv "$($env:RUN_DIR)\reports\edt-validate.tsv" -Force
+          }
+
+      - name: Create File IB, Load Configuration & CheckConfig
+        run: |
+          $ib = "$($env:RUN_DIR)\ib"
+          $xml = "$($env:RUN_DIR)\xml"
+          $logCreate = "$($env:RUN_DIR)\reports\ib-create.log"
+          $logLoad = "$($env:RUN_DIR)\reports\ib-load.log"
+          $logCheck = "$($env:RUN_DIR)\reports\ib-check.log"
+
+          & $env:V8_EXE CREATEINFOBASE "File=`"$ib`";" /DisableStartupDialogs /Out $logCreate | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "CREATEINFOBASE failed (exit=$LASTEXITCODE)" }
+
+          & $env:V8_EXE DESIGNER /F "$ib" /LoadConfigFromFiles "$xml" /UpdateDBCfg /DisableStartupDialogs /Out $logLoad | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            if (Test-Path $logLoad) { Get-Content $logLoad }
+            throw "LoadConfigFromFiles / UpdateDBCfg failed (exit=$LASTEXITCODE)"
+          }
+
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & $env:V8_EXE DESIGNER /F "$ib" /CheckConfig -ThinClient -Server -ExternalConnection /DisableStartupDialogs /Out $logCheck | Out-Null
+          $checkRc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEAP
+          Write-Host "CheckConfig exit code: $checkRc"
+          if (Test-Path $logCheck) { Get-Content $logCheck | Select-Object -First 40 }
+
+      - name: Run 1C Regression Tests
+        id: regression
+        run: |
+          $ib = "$($env:RUN_DIR)\ib"
+          $reportJson = "$($env:RUN_DIR)\reports\regression-results.json"
+          $outLog = "$($env:RUN_DIR)\reports\regression-1c.log"
+
+          $proc = Start-Process -FilePath $env:V8_EXE -ArgumentList @(
+            "ENTERPRISE",
+            "/F`"$ib`"",
+            "/C`"FormEditorRegression=$reportJson`"",
+            "/DisableStartupDialogs",
+            "/DisableStartupMessages",
+            "/Out", "`"$outLog`""
+          ) -PassThru -Wait
+          Write-Host "1C regression exit code: $($proc.ExitCode)"
+
+          if (-not (Test-Path $reportJson)) {
+            $errFile = "$reportJson.error.txt"
+            if (Test-Path $errFile) { Get-Content $errFile }
+            "status=MISSING" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            throw "Regression report was not created: $reportJson"
+          }
+
+          $data = Get-Content $reportJson -Raw -Encoding UTF8 | ConvertFrom-Json
+          $total = @($data.results).Count
+          $passed = @($data.results | Where-Object { $_.status -eq 'PASS' }).Count
+          $failed = @($data.results | Where-Object { $_.status -ne 'PASS' }).Count
+          "status=$($data.status)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "total=$total" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "passed=$passed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "failed=$failed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Regression: status=$($data.status), passed=$passed/$total, failed=$failed"
+
+      - name: Capture Form Screenshots (Windows)
+        if: always()
+        continue-on-error: true
+        run: |
+          $ib = "$($env:RUN_DIR)\ib"
+          $shotDir = "$($env:RUN_DIR)\reports\screenshots"
+          if (-not (Test-Path $ib)) {
+            Write-Host "IB not found at $ib; skipping screenshots."
+            return
+          }
+          & "$PWD\scripts\capture-form-windows.ps1" -V8Exe $env:V8_EXE -IbPath $ib -OutDir $shotDir -Sizes @("1280x720", "1440x900")
+
+      - name: Fetch baseline screenshots from ci-previews (with local cache fallback)
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $baseDir = "$($env:RUN_DIR)\reports\baseline-screenshots"
+          $work = Join-Path $env:RUN_DIR "ci-previews-fetch"
+          if (Test-Path $work) { Remove-Item $work -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+          $remote = "https://x-access-token:$($env:GH_TOKEN)@github.com/$($env:GITHUB_REPOSITORY).git"
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          git clone --quiet --depth 1 --branch ci-previews $remote $work 2>$null
+          $rc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEAP
+          $global:LASTEXITCODE = 0
+
+          if ($rc -eq 0 -and (Test-Path (Join-Path $work "baseline"))) {
+            Copy-Item (Join-Path $work "baseline\*.png") $baseDir -Force -ErrorAction SilentlyContinue
+            $cnt = @(Get-ChildItem $baseDir -Filter "*.png" -ErrorAction SilentlyContinue).Count
+            Write-Host "Fetched $cnt baseline screenshot(s) from ci-previews/baseline"
+          } elseif (Test-Path $env:BASE_SHOTS_CACHE) {
+            Copy-Item (Join-Path $env:BASE_SHOTS_CACHE "*.png") $baseDir -Force -ErrorAction SilentlyContinue
+            $cnt = @(Get-ChildItem $baseDir -Filter "*.png" -ErrorAction SilentlyContinue).Count
+            Write-Host "Restored $cnt baseline screenshot(s) from local cache"
+          } else {
+            Write-Host "No baseline screenshots yet (first run)."
+          }
+
+      - name: Compare screenshots (Before / After / Diff)
+        id: visual
+        if: always()
+        continue-on-error: true
+        env:
+          PR_NUM: ${{ github.event.pull_request.number || '' }}
+        run: |
+          $baseDir = "$($env:RUN_DIR)\reports\baseline-screenshots"
+          $currDir = "$($env:RUN_DIR)\reports\screenshots"
+          $outDir = "$($env:RUN_DIR)\reports\visual-diff"
+
+          $previewBase = ""
+          if ($env:PR_NUM) {
+            $previewBase = "https://raw.githubusercontent.com/$($env:GITHUB_REPOSITORY)/ci-previews/pr-$($env:PR_NUM)"
+          }
+
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & $env:PYTHON_EXE -c "import PIL" 2>$null
+          $hasPil = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEAP
+          if (-not $hasPil) {
+            Write-Host "Installing Pillow for visual diff..."
+            & $env:PYTHON_EXE -m pip install --quiet pillow
+          }
+
+          $argsList = @(
+            "$PWD\scripts\compare_screenshots.py",
+            "--baseline-dir", $baseDir,
+            "--current-dir", $currDir,
+            "--output-dir", $outDir
+          )
+          if ($previewBase) {
+            $argsList += @("--preview-base-url", $previewBase)
+          }
+          & $env:PYTHON_EXE @argsList
+
+          $jsonPath = Join-Path $outDir "visual-diff.json"
+          if (Test-Path $jsonPath) {
+            $vd = Get-Content $jsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            "has_changes=$($vd.has_changes.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "changed=$($vd.counts.changed)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "resized=$($vd.counts.resized)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "unchanged=$($vd.counts.unchanged)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "new=$($vd.counts.new)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Publish previews & update baseline (ci-previews branch)
+        if: always() && (github.event_name == 'push' && github.ref == 'refs/heads/master' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUM: ${{ github.event.pull_request.number || '' }}
+        run: |
+          $currDir = "$($env:RUN_DIR)\reports\screenshots"
+          $baseDir = "$($env:RUN_DIR)\reports\baseline-screenshots"
+          $diffDir = "$($env:RUN_DIR)\reports\visual-diff\diff"
+          $pngs = @(Get-ChildItem $currDir -Filter "*.png" -ErrorAction SilentlyContinue)
+          if ($pngs.Count -eq 0) {
+            Write-Host "No screenshots captured; skipping ci-previews publish."
+            return
+          }
+
+          $work = Join-Path $env:RUN_DIR "ci-previews-push"
+          if (Test-Path $work) { Remove-Item $work -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+          $remote = "https://x-access-token:$($env:GH_TOKEN)@github.com/$($env:GITHUB_REPOSITORY).git"
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          Push-Location $work
+          try {
+            git init -q
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git remote add origin $remote
+            git fetch --quiet --depth=1 origin ci-previews *>$null
+            if ($LASTEXITCODE -eq 0) {
+              git checkout -q -b ci-previews FETCH_HEAD
+            } else {
+              $global:LASTEXITCODE = 0
+              git checkout -q --orphan ci-previews
+            }
+
+            if ($env:PR_NUM) {
+              $dst = Join-Path $work "pr-$($env:PR_NUM)"
+              if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
+              New-Item -ItemType Directory -Force -Path "$dst\baseline", "$dst\current", "$dst\diff" | Out-Null
+              Copy-Item "$currDir\*.png" "$dst\current" -Force -ErrorAction SilentlyContinue
+              Copy-Item "$baseDir\*.png" "$dst\baseline" -Force -ErrorAction SilentlyContinue
+              Copy-Item "$diffDir\*.png" "$dst\diff" -Force -ErrorAction SilentlyContinue
+              git add "pr-$($env:PR_NUM)"
+              git commit -q -m "ci(previews): update screenshots for PR #$($env:PR_NUM)" 2>$null
+            } else {
+              $dst = Join-Path $work "baseline"
+              New-Item -ItemType Directory -Force -Path $dst | Out-Null
+              Copy-Item "$currDir\*.png" $dst -Force -ErrorAction SilentlyContinue
+              git add "baseline"
+              git commit -q -m "ci(baseline): update master screenshots ($($env:GITHUB_SHA.Substring(0,7)))" 2>$null
+
+              New-Item -ItemType Directory -Force -Path $env:BASE_SHOTS_CACHE | Out-Null
+              Copy-Item "$currDir\*.png" $env:BASE_SHOTS_CACHE -Force -ErrorAction SilentlyContinue
+            }
+
+            if ($LASTEXITCODE -eq 0) {
+              git push --quiet -f origin ci-previews
+              Write-Host "Published screenshots to ci-previews branch."
+            } else {
+              Write-Host "No screenshot changes to commit to ci-previews."
+            }
+          } finally {
+            Pop-Location
+            $ErrorActionPreference = $prevEAP
+            $global:LASTEXITCODE = 0
+          }
+
+      - name: Build summary & PR comment
+        if: always()
+        env:
+          REG_STATUS: ${{ steps.regression.outputs.status || 'NOT_RUN' }}
+          REG_TOTAL: ${{ steps.regression.outputs.total || '0' }}
+          REG_PASSED: ${{ steps.regression.outputs.passed || '0' }}
+          REG_FAILED: ${{ steps.regression.outputs.failed || '0' }}
+        run: |
+          $regIcon = if ($env:REG_STATUS -eq 'PASS') { '✅' } elseif ($env:REG_STATUS -eq 'FAIL') { '❌' } else { '⚠️' }
+          $lines = @(
+            "<!-- formeditor-ci-1c-report -->",
+            "## 🧪 1C EDT, Regression & Visual Diff — FormEditor",
+            "",
+            "- **Платформа 1С:** ``$($env:V8_VER)``",
+            "- **Регрессионные тесты:** $regIcon ``$($env:REG_STATUS)`` ($($env:REG_PASSED)/$($env:REG_TOTAL) passed, failed: $($env:REG_FAILED))",
+            ""
+          )
+
+          $mdPath = "$($env:RUN_DIR)\reports\visual-diff\visual-diff.md"
+          if (Test-Path $mdPath) {
+            $lines += (Get-Content $mdPath -Raw -Encoding UTF8).TrimEnd()
+            $lines += ""
+          }
+
+          $body = ($lines -join "`n") + "`n"
+          $body | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          [System.IO.File]::WriteAllText("$($env:RUN_DIR)\reports\pr-comment.md", $body, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Post Sticky PR Comment
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const commentFile = path.join(process.env.RUN_DIR, 'reports', 'pr-comment.md');
+            if (!fs.existsSync(commentFile)) {
+              core.info('pr-comment.md not found, skipping PR comment');
+              return;
+            }
+            const body = fs.readFileSync(commentFile, 'utf8');
+            const marker = '<!-- formeditor-ci-1c-report -->';
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      - name: Upload 1C CI Reports & Screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 1c-ci-reports
+          path: ${{ env.RUN_DIR }}/reports/
+          if-no-files-found: ignore
