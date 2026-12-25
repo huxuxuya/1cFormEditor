@@ -99,7 +99,8 @@ if ($env:RUN_SONAR -eq 'true') {
     $scannerArgs = @(
       "-Dsonar.host.url=$($sonarHost.TrimEnd('/'))",
       "-Dsonar.token=$sonarToken",
-      "-Dsonar.scanner.skipJreProvisioning=true"
+      "-Dsonar.scanner.skipJreProvisioning=true",
+      "-Dsonar.scanner.javaExePath=$java25"
     )
     if ($eventName -eq 'pull_request') {
       $scannerArgs += "-Dsonar.pullrequest.key=$prNum"
@@ -243,20 +244,21 @@ if ($env:RUN_1C -eq 'true') {
       if ($LASTEXITCODE -ne 0) {
         $oneCErr = "CREATEINFOBASE failed (exit=$LASTEXITCODE)"
       } else {
-        $prevEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        & $env:V8_EXE DESIGNER /F "$ib" /LoadConfigFromFiles "$xml" /UpdateDBCfg /CheckConfig -ThinClient -Server -ExternalConnection /DisableStartupDialogs /Out $logLoad | Out-Null
+        $logCheck = "$runDir\reports\ib-check.log"
+        & $env:V8_EXE DESIGNER /F "$ib" /LoadConfigFromFiles "$xml" /UpdateDBCfg /DisableStartupDialogs /Out $logLoad | Out-Null
         $loadRc = $LASTEXITCODE
-        $ErrorActionPreference = $prevEAP
-        Write-Host "DESIGNER load+update+check exit code: $loadRc"
-        if (Test-Path $logLoad) { Get-Content $logLoad | Select-Object -First 40 }
+        Write-Host "DESIGNER load+update exit code: $loadRc"
         if ($loadRc -ne 0) {
-          $logTxt = if (Test-Path $logLoad) { Get-Content $logLoad -Raw } else { "" }
-          if ($logTxt -match 'Загрузка|Ошибка загрузки|Load|не найден|синтаксич' -and $logTxt -notmatch 'Проверка конфигурации') {
-            $oneCErr = "LoadConfigFromFiles / UpdateDBCfg failed (exit=$loadRc)"
-          }
-        }
-        if (-not $oneCErr) {
+          if (Test-Path $logLoad) { Get-Content $logLoad }
+          $oneCErr = "LoadConfigFromFiles /UpdateDBCfg failed (exit=$loadRc)"
+        } else {
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & $env:V8_EXE DESIGNER /F "$ib" /CheckConfig -ThinClient -Server -ExternalConnection /DisableStartupDialogs /Out $logCheck | Out-Null
+          $checkRc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEAP
+          Write-Host "CheckConfig exit code: $checkRc"
+          if (Test-Path $logCheck) { Get-Content $logCheck | Select-Object -First 40 }
           New-Item -ItemType Directory -Force -Path $env:IB_CACHE | Out-Null
           Copy-Item "$ib\*" $env:IB_CACHE -Recurse -Force
           $tsvSrc = "$runDir\reports\edt-validate.tsv"
@@ -281,9 +283,14 @@ if ($env:RUN_1C -eq 'true') {
       "/DisableStartupDialogs",
       "/DisableStartupMessages",
       "/Out", "`"$outLog`""
-    ) -PassThru -Wait
+    ) -PassThru
+    $regFinished = $proc.WaitForExit(60000)
+    if (-not $regFinished) {
+      Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+      $oneCErr = "1C regression timed out after 60s"
+    }
     $regSec = $swReg.Elapsed.TotalSeconds
-    Write-Host ("1C regression exit=$($proc.ExitCode) in {0:N2}s" -f $regSec)
+    Write-Host ("1C regression finished=$regFinished exit=$($proc.ExitCode) in {0:N2}s" -f $regSec)
 
     if (-not (Test-Path $reportJson)) {
       $regStatus = 'MISSING'
