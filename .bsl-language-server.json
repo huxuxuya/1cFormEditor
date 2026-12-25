@@ -7,7 +7,7 @@
     "ordinaryAppSupport": false
   },
   "codeLens": {
-    "showCognitiveComplexity": true,
-    "showCyclomaticComplexity": true
+    "showCognitiveComplexity": false,
+    "showCyclomaticComplexity": false
   }
 }
