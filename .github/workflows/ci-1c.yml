@@ -233,5 +233,7 @@ jobs:
         with:
           name: 1c-ci-reports
           compression-level: 1
-          path: ${{ env.RUN_DIR }}/reports/
+          path: |
+            ${{ env.RUN_DIR }}/reports/
+            !${{ env.RUN_DIR }}/reports/baseline-screenshots/
           if-no-files-found: ignore

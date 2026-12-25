@@ -76,8 +76,15 @@ if ($env:RUN_SONAR -eq 'true') {
     }
 
     $swBsl = [Diagnostics.Stopwatch]::StartNew()
-    Log "Starting native BSL LS ($java25)..."
-    $bslOut = & $java25 "-XX:TieredStopAtLevel=1" "-Dfile.encoding=UTF-8" "-Dsun.jnu.encoding=UTF-8" "--enable-native-access=ALL-UNNAMED" `
+    $jsaPath = Join-Path $deps "bsl-ls-$bslVer-full.jsa"
+    $bslJvmArgs = @("-XX:TieredStopAtLevel=1", "-Dfile.encoding=UTF-8", "-Dsun.jnu.encoding=UTF-8", "--enable-native-access=ALL-UNNAMED")
+    if (Test-Path $jsaPath) {
+      $bslJvmArgs = @("-XX:SharedArchiveFile=$jsaPath") + $bslJvmArgs
+      Log "Starting native BSL LS with AppCDS ($jsaPath)..."
+    } else {
+      Log "Starting native BSL LS ($java25)..."
+    }
+    $bslOut = & $java25 @bslJvmArgs `
       -jar $jarPath -a -s "FormEditor/src" -o "build/sonar" -r json -c ".bsl-language-server.json" 2>&1
     $bslRc = $LASTEXITCODE
     $bslSec = $swBsl.Elapsed.TotalSeconds
@@ -115,6 +122,7 @@ if ($env:RUN_SONAR -eq 'true') {
       $env:SONAR_USER_HOME = "C:\ci-cache\sonar-home"
       New-Item -ItemType Directory -Force -Path $env:SONAR_USER_HOME | Out-Null
       $env:JAVA_TOOL_OPTIONS = "-XX:TieredStopAtLevel=1"
+      $env:SONAR_SCANNER_OPTS = "-XX:TieredStopAtLevel=1"
       $scanOut = & $scannerBat @scannerArgs 2>&1
       $scanRc = $LASTEXITCODE
     } else {
